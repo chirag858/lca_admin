@@ -34,6 +34,10 @@ type TenantUsage = {
   maxStaffTotal: number | null;
   staffUsed: number;
   createdAt?: string;
+  onboardingStage?: "payment_pending" | "setup_pending" | "onboarded";
+  onboardingStageLabel?: string;
+  city?: string | null;
+  state?: string | null;
 };
 
 const COLORS = ["#6366f1", "#22c55e", "#f59e0b", "#06b6d4", "#a855f7", "#ef4444"];
@@ -42,6 +46,16 @@ const PAYMENT_COLORS: Record<PaymentStatus, string> = {
   Pending: "#f59e0b",
   Failed: "#ef4444",
   Cancelled: "#94a3b8",
+};
+const ONBOARDING_STAGE_ORDER: NonNullable<TenantUsage["onboardingStage"]>[] = [
+  "payment_pending",
+  "setup_pending",
+  "onboarded",
+];
+const ONBOARDING_STAGE_COLORS: Record<NonNullable<TenantUsage["onboardingStage"]>, string> = {
+  payment_pending: "#f59e0b",
+  setup_pending: "#06b6d4",
+  onboarded: "#22c55e",
 };
 
 function BarRow({ label, value, max, color, display }: { label: string; value: number; max: number; color: string; display?: string }) {
@@ -403,6 +417,40 @@ export default function PlatformAnalytics() {
     }));
   }, [rangedTenants]);
 
+  const onboardingFunnel = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of rangedTenants) {
+      if (!t.onboardingStage) continue;
+      counts.set(t.onboardingStage, (counts.get(t.onboardingStage) ?? 0) + 1);
+    }
+    return ONBOARDING_STAGE_ORDER.filter((stage) => counts.has(stage)).map((stage) => ({
+      stage,
+      label: rangedTenants.find((t) => t.onboardingStage === stage)?.onboardingStageLabel ?? stage,
+      value: counts.get(stage) ?? 0,
+      color: ONBOARDING_STAGE_COLORS[stage],
+    }));
+  }, [rangedTenants]);
+  const maxOnboardingFunnel = Math.max(1, ...onboardingFunnel.map((o) => o.value));
+
+  const geoDistribution = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of rangedTenants) counts.set(t.state?.trim() || "Unknown", (counts.get(t.state?.trim() || "Unknown") ?? 0) + 1);
+    return [...counts.entries()]
+      .map(([label, value]) => ({ label, value }))
+      .sort((a, b) => b.value - a.value)
+      .slice(0, 8);
+  }, [rangedTenants]);
+  const maxGeoDistribution = Math.max(1, ...geoDistribution.map((g) => g.value));
+  const hasLocationData = rangedTenants.some((t) => !!t.state);
+
+  const cumulativeTenantsTrend = useMemo(() => {
+    let running = 0;
+    return newTenantsTrend.map((p) => {
+      running += p.value;
+      return { label: p.label, value: running };
+    });
+  }, [newTenantsTrend]);
+
   async function logout() {
     try {
       await fetch("/api/logout", { method: "POST" });
@@ -505,6 +553,22 @@ export default function PlatformAnalytics() {
                 <CardHeading title="Revenue trend" text="Paid revenue by tenant onboarding period." />
                 <LineChart points={revenueTrend} color="#22c55e" valuePrefix="₹" />
               </section>
+              <section className="card catalogue">
+                <CardHeading title="Total tenants over time" text="Cumulative tenant count — the running total, not new additions per period." />
+                <LineChart points={cumulativeTenantsTrend} color="#a855f7" />
+              </section>
+              <section className="card catalogue">
+                <CardHeading title="Onboarding funnel" text="Where tenants currently sit — payment pending, setup pending, or fully onboarded." />
+                <div className="bar-chart">
+                  {onboardingFunnel.length ? (
+                    onboardingFunnel.map((o) => (
+                      <BarRow key={o.stage} label={o.label} value={o.value} max={maxOnboardingFunnel} color={o.color} display={`${o.value} tenants`} />
+                    ))
+                  ) : (
+                    <p className="text-muted">No onboarding-stage data yet.</p>
+                  )}
+                </div>
+              </section>
             </div>
           ) : (
             <section className="card catalogue">
@@ -560,6 +624,19 @@ export default function PlatformAnalytics() {
             <section className="card catalogue">
               <CardHeading title="Firm & staff utilization" text="Current share of tenants in each capacity bracket (snapshot, not historical)." />
               <Histogram bins={utilizationHistogram} color="#f59e0b" />
+            </section>
+
+            <section className="card catalogue">
+              <CardHeading title="Tenants by state" text="Geographic distribution, by each tenant's first firm address." />
+              <div className="bar-chart">
+                {hasLocationData ? (
+                  geoDistribution.map((g, i) => (
+                    <BarRow key={g.label} label={g.label} value={g.value} max={maxGeoDistribution} color={COLORS[i % COLORS.length]} display={`${g.value} tenants`} />
+                  ))
+                ) : (
+                  <p className="text-muted">No tenant addresses on file yet.</p>
+                )}
+              </div>
             </section>
 
             <section className="card catalogue" style={{ gridColumn: "1 / -1" }}>

@@ -13,10 +13,13 @@
     "check": "tsc --noEmit && eslint . && next build"
   },
   "dependencies": {
+    "@types/leaflet": "^1.9.23",
+    "leaflet": "^1.9.4",
     "lucide-react": "^1.52.0",
     "next": "^16.4.0",
     "react": "^19.3.0",
-    "react-dom": "^19.3.0"
+    "react-dom": "^19.3.0",
+    "react-leaflet": "^5.0.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.4",

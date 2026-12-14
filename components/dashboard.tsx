@@ -13,7 +13,9 @@ import {
   EyeOff,
   CreditCard,
 } from "lucide-react";
+import dynamic from "next/dynamic";
 import { fetchJson } from "@/lib/http";
+import { toTenantMapPoints } from "@/lib/tenant-map-points";
 import { PageHeader } from "./ui/page-header";
 import { CardHeading } from "./ui/card-heading";
 import { EmptyState } from "./ui/empty-state";
@@ -74,13 +76,98 @@ type TenantUsage = {
   isAccessBlocked: boolean;
   onboardingStage: "payment_pending" | "setup_pending" | "onboarded";
   onboardingStageLabel: string;
+  city: string | null;
+  state: string | null;
 };
+
+const TenantMap = dynamic(() => import("./tenant-map"), {
+  ssr: false,
+  loading: () => <div className="tenant-map-canvas tenant-map-loading">Loading map…</div>,
+});
 
 const ONBOARDING_TONE: Record<TenantUsage["onboardingStage"], "amber" | "green"> = {
   payment_pending: "amber",
   setup_pending: "amber",
   onboarded: "green",
 };
+
+const CHART_COLORS = ["#6366f1", "#22c55e", "#f59e0b", "#06b6d4", "#a855f7", "#ef4444"];
+const PAYMENT_CHART_COLORS: Record<PaymentStatus, string> = {
+  Paid: "#22c55e",
+  Pending: "#f59e0b",
+  Failed: "#ef4444",
+  Cancelled: "#94a3b8",
+};
+const ONBOARDING_CHART_COLORS: Record<TenantUsage["onboardingStage"], string> = {
+  payment_pending: "#f59e0b",
+  setup_pending: "#06b6d4",
+  onboarded: "#22c55e",
+};
+
+function MiniBarRow({ label, value, max, color }: { label: string; value: number; max: number; color: string }) {
+  const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0;
+  return (
+    <div className="bar-row">
+      <span className="bar-label" title={label}>
+        {label}
+      </span>
+      <div className="bar-track">
+        <div className="bar-fill" style={{ width: `${pct}%`, background: color }} />
+      </div>
+      <span className="bar-value">{value}</span>
+    </div>
+  );
+}
+
+function MiniDonut({ segments }: { segments: { label: string; value: number; color: string }[] }) {
+  const total = segments.reduce((s, seg) => s + seg.value, 0);
+  const radius = 42;
+  const circumference = 2 * Math.PI * radius;
+  let offset = 0;
+  return (
+    <div className="donut-wrap">
+      <svg viewBox="0 0 108 108" width={120} height={120}>
+        <g transform="translate(54,54) rotate(-90)">
+          <circle r={radius} fill="none" stroke="var(--border-soft, #e2e8f0)" strokeWidth={16} />
+          {total > 0 &&
+            segments.map((seg) => {
+              const fraction = seg.value / total;
+              const dash = fraction * circumference;
+              const circle = (
+                <circle
+                  key={seg.label}
+                  r={radius}
+                  fill="none"
+                  stroke={seg.color}
+                  strokeWidth={16}
+                  strokeDasharray={`${dash} ${circumference - dash}`}
+                  strokeDashoffset={-offset}
+                  strokeLinecap="butt"
+                />
+              );
+              offset += dash;
+              return circle;
+            })}
+        </g>
+        <text x={54} y={50} textAnchor="middle" fontSize={18} fontWeight={700} fill="var(--text-primary, #0f172a)">
+          {total}
+        </text>
+        <text x={54} y={66} textAnchor="middle" fontSize={9} fill="var(--text-muted, #64748b)">
+          total
+        </text>
+      </svg>
+      <ul className="donut-legend">
+        {segments.map((seg) => (
+          <li key={seg.label}>
+            <span className="dot" style={{ background: seg.color }} />
+            {seg.label}
+            <strong>{seg.value}</strong>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 function OnboardingStagePill({ stage, label }: { stage: TenantUsage["onboardingStage"]; label: string }) {
   return <span className={`usage-pill usage-${ONBOARDING_TONE[stage]}`}>{label}</span>;
@@ -245,6 +332,48 @@ export default function AdminDashboard() {
     [tenants],
   );
 
+  const planBreakdown = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of tenants) counts.set(t.subscriptionPackage, (counts.get(t.subscriptionPackage) ?? 0) + 1);
+    return packages
+      .map((p) => ({ code: p.code, label: p.displayName, value: counts.get(p.code) ?? 0 }))
+      .sort((a, b) => b.value - a.value);
+  }, [tenants, packages]);
+  const maxPlanBreakdown = Math.max(1, ...planBreakdown.map((p) => p.value));
+
+  const paymentStatusBreakdown = useMemo(() => {
+    const counts = new Map<PaymentStatus, number>();
+    for (const t of tenants) counts.set(t.paymentStatus, (counts.get(t.paymentStatus) ?? 0) + 1);
+    return (["Paid", "Pending", "Failed", "Cancelled"] as PaymentStatus[])
+      .filter((s) => counts.has(s))
+      .map((label) => ({ label, value: counts.get(label) ?? 0, color: PAYMENT_CHART_COLORS[label] }));
+  }, [tenants]);
+
+  const onboardingBreakdown = useMemo(() => {
+    const counts = new Map<TenantUsage["onboardingStage"], number>();
+    for (const t of tenants) counts.set(t.onboardingStage, (counts.get(t.onboardingStage) ?? 0) + 1);
+    return (["payment_pending", "setup_pending", "onboarded"] as TenantUsage["onboardingStage"][])
+      .filter((s) => counts.has(s))
+      .map((stage) => ({
+        stage,
+        label: tenants.find((t) => t.onboardingStage === stage)?.onboardingStageLabel ?? stage,
+        value: counts.get(stage) ?? 0,
+      }));
+  }, [tenants]);
+  const maxOnboardingBreakdown = Math.max(1, ...onboardingBreakdown.map((o) => o.value));
+
+  const statusBreakdown = useMemo(() => {
+    const active = tenants.filter((t) => t.isActive).length;
+    const inactive = tenants.length - active;
+    return [
+      { label: "Active", value: active, color: "#22c55e" },
+      { label: "Inactive", value: inactive, color: "#ef4444" },
+    ].filter((s) => s.value > 0);
+  }, [tenants]);
+
+  const [showMap, setShowMap] = useState(true);
+  const mapPoints = useMemo(() => toTenantMapPoints(tenants), [tenants]);
+
   useEffect(() => {
     setPage(1);
   }, [search, planFilter, statusFilter, paymentFilter, stageFilter]);
@@ -316,6 +445,65 @@ export default function AdminDashboard() {
                 </span>
               </article>
             ))}
+          </section>
+
+          <div className="analytics-grid">
+            <section className="card catalogue">
+              <CardHeading title="Tenants by plan" text="Current subscription package mix." />
+              <div className="bar-chart">
+                {planBreakdown.some((p) => p.value > 0) ? (
+                  planBreakdown
+                    .filter((p) => p.value > 0)
+                    .map((p, i) => (
+                      <MiniBarRow key={p.code} label={p.label} value={p.value} max={maxPlanBreakdown} color={CHART_COLORS[i % CHART_COLORS.length]} />
+                    ))
+                ) : (
+                  <p className="text-muted">No tenants yet.</p>
+                )}
+              </div>
+            </section>
+
+            <section className="card catalogue">
+              <CardHeading title="Payment status" text="Billing status across every tenant." />
+              <MiniDonut segments={paymentStatusBreakdown} />
+            </section>
+
+            <section className="card catalogue">
+              <CardHeading title="Onboarding stage" text="Where tenants currently sit in onboarding." />
+              <div className="bar-chart">
+                {onboardingBreakdown.length ? (
+                  onboardingBreakdown.map((o, i) => (
+                    <MiniBarRow
+                      key={o.stage}
+                      label={o.label}
+                      value={o.value}
+                      max={maxOnboardingBreakdown}
+                      color={ONBOARDING_CHART_COLORS[o.stage] ?? CHART_COLORS[i % CHART_COLORS.length]}
+                    />
+                  ))
+                ) : (
+                  <p className="text-muted">No tenants yet.</p>
+                )}
+              </div>
+            </section>
+
+            <section className="card catalogue">
+              <CardHeading title="Tenant status" text="Active vs. inactive, across the full tenant base." />
+              <MiniDonut segments={statusBreakdown} />
+            </section>
+          </div>
+
+          <section className="card widget-card tenant-map-card">
+            <div className="widget-header">
+              <div>
+                <h3>Tenant locations</h3>
+                <small>{mapPoints.length} of {tenants.length} tenants mapped, by first firm&apos;s city/state. Green = active, red = inactive.</small>
+              </div>
+              <button type="button" className="button" onClick={() => setShowMap((v) => !v)}>
+                {showMap ? "Hide map" : "Show map"}
+              </button>
+            </div>
+            {showMap && (mapPoints.length ? <TenantMap points={mapPoints} /> : <p className="low">No tenants have a city/state on file yet — add one from a tenant&apos;s firm details.</p>)}
           </section>
 
           <section className="card catalogue">
